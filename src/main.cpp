@@ -6,14 +6,32 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
+#include <PubSubClient.h>
 
 // WiFi Configuration - CHANGE THESE!
 const char* ssid = "Gua";
 const char* password = "12345678";
 
+// MQTT Configuration - CHANGE THESE!
+const char* mqtt_server = "test.mosquitto.org";  // Public MQTT broker (or use your own)
+const int mqtt_port = 1883;
+const char* mqtt_user = "";     // Leave empty if no authentication
+const char* mqtt_password = ""; // Leave empty if no authentication
+const char* mqtt_client_id = "ESP32-TempControl";
+
+// MQTT Topics
+const char* topic_data = "kel2/data";  // Combined data as JSON
+const char* topic_set_mintemp = "kel2/set/mintemp";
+const char* topic_set_maxtemp = "kel2/set/maxtemp";
+const char* topic_set_mode = "kel2/set/mode";
+const char* topic_set_position = "kel2/set/position";
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
 // DHT22 Configuration
 #define DHTPIN 4          // GPIO4 for DHT22 data pin
-#define DHTTYPE DHT22
+#define DHTTYPE DHT11
 DHT dht(DHTPIN, DHTTYPE);
 
 // LCD I2C Configuration (16x2)
@@ -51,6 +69,14 @@ AsyncWebServer server(80);
 float currentTemp = 0;
 float currentHumidity = 0;
 
+void disableStepperPower() {
+  // Disable all stepper pins to prevent overheating
+  digitalWrite(STEPPER_PIN1, LOW);
+  digitalWrite(STEPPER_PIN2, LOW);
+  digitalWrite(STEPPER_PIN3, LOW);
+  digitalWrite(STEPPER_PIN4, LOW);
+}
+
 void moveStepperToPosition(long targetPosition) {
   stepper.moveTo(targetPosition);
   while (stepper.distanceToGo() != 0) {
@@ -58,6 +84,10 @@ void moveStepperToPosition(long targetPosition) {
   }
   currentStepperPos = targetPosition;
   preferences.putLong("stepperPos", currentStepperPos);
+  
+  // Disable power after reaching position to prevent overheating
+  delay(100);  // Small delay to ensure position is held
+  disableStepperPower();
 }
 
 void updateStepperByTemp(float temp) {
@@ -81,6 +111,91 @@ void updateStepperByTemp(float temp) {
     Serial.print("Moving stepper to position: ");
     Serial.println(targetPos);
     moveStepperToPosition(targetPos);
+  }
+}
+
+
+// MQTT reconnect and publish functions
+void reconnectMQTT() {
+  while (!mqttClient.connected()) {
+    Serial.print("Attempting MQTT connection...");
+    
+    if (mqttClient.connect(mqtt_client_id, mqtt_user, mqtt_password)) {
+      Serial.println("connected");
+      
+      // Subscribe to control topics
+      mqttClient.subscribe(topic_set_mintemp);
+      mqttClient.subscribe(topic_set_maxtemp);
+      mqttClient.subscribe(topic_set_mode);
+      mqttClient.subscribe(topic_set_position);
+      
+      lcd.setCursor(0, 1);
+      lcd.print("MQTT Connected  ");
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" retry in 5s");
+      delay(5000);
+    }
+  }
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String message = "";
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  
+  Serial.print("MQTT received [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(message);
+  
+  if (String(topic) == topic_set_mintemp) {
+    minTemp = message.toFloat();
+    preferences.putFloat("minTemp", minTemp);
+    Serial.print("Min temp set to: ");
+    Serial.println(minTemp);
+  }
+  else if (String(topic) == topic_set_maxtemp) {
+    maxTemp = message.toFloat();
+    preferences.putFloat("maxTemp", maxTemp);
+    Serial.print("Max temp set to: ");
+    Serial.println(maxTemp);
+  }
+  else if (String(topic) == topic_set_mode) {
+    autoMode = (message == "auto" || message == "1");
+    preferences.putBool("autoMode", autoMode);
+    Serial.print("Mode set to: ");
+    Serial.println(autoMode ? "AUTO" : "MANUAL");
+  }
+  else if (String(topic) == topic_set_position) {
+    if (!autoMode) {
+      long pos = message.toInt();
+      pos = constrain(pos, 0, STEPS_270_DEGREES);
+      moveStepperToPosition(pos);
+      Serial.print("Position set to: ");
+      Serial.println(pos);
+    }
+  }
+}
+
+void publishMQTT() {
+  if (mqttClient.connected()) {
+    String json = "{";
+    json += "\"temperature\":" + String(currentTemp, 2) + ",";
+    json += "\"humidity\":" + String(currentHumidity, 2) + ",";
+    json += "\"position\":" + String(currentStepperPos) + ",";
+    json += "\"mode\":\"" + String(autoMode ? "auto" : "manual") + "\",";
+    json += "\"status\":\"online\",";
+    json += "\"minTemp\":" + String(minTemp, 2) + ",";
+    json += "\"maxTemp\":" + String(maxTemp, 2);
+    json += "}";
+    
+    mqttClient.publish(topic_data, json.c_str());
+    
+    Serial.print("MQTT Published: ");
+    Serial.println(json);
   }
 }
 
@@ -154,6 +269,14 @@ void setup() {
   stepper.setAcceleration(500);
   stepper.setCurrentPosition(currentStepperPos);
   
+  // Initialize MQTT
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setCallback(mqttCallback);
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    reconnectMQTT();
+  }
+  
   // Web server routes
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
     String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'>";
@@ -170,7 +293,7 @@ void setup() {
     html += "document.getElementById('mode').innerText=d.autoMode?'AUTO':'MANUAL';";
     html += "document.getElementById('minTemp').value=d.minTemp.toFixed(1);";
     html += "document.getElementById('maxTemp').value=d.maxTemp.toFixed(1);";
-    html += "document.getElementById('manualPos').value=d.position;";
+    // html += "document.getElementById('manualPos').value=d.position;";
     html += "}).catch(e=>console.error('Error:',e));}";
     html += "function setTemp(){const min=document.getElementById('minTemp').value;";
     html += "const max=document.getElementById('maxTemp').value;";
@@ -300,8 +423,24 @@ void loop() {
     if (autoMode) {
       updateStepperByTemp(currentTemp);
     }
+    
+    // Publish to MQTT
+    publishMQTT();
   }
   
-  // Run stepper motor smoothly
-  stepper.run();
+  // MQTT connection check and reconnect
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!mqttClient.connected()) {
+      reconnectMQTT();
+    }
+    mqttClient.loop();
+  }
+  
+  // Run stepper only if it has distance to go
+  if (stepper.distanceToGo() != 0) {
+    stepper.run();
+  } else {
+    // Disable power when not moving to prevent overheating
+    disableStepperPower();
+  }
 }
